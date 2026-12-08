@@ -17,6 +17,7 @@ import { authRouter } from "./routes/auth.js";
 import { adminRouter } from "./routes/admin.js";
 
 const app = express();
+app.set('trust proxy', 1);
 const defaultPort = Number(process.env.PORT || 8080);
 
 const allowedOrigins = [
