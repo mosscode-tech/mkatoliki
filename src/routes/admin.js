@@ -15,9 +15,11 @@ const upload = multer({ storage: storage }).single("image");
 
 const editableProductFields = [
   "name",
-  "brand",
+  "sku",
   "description",
   "price",
+  "wholesalePrice",
+  "wholesaleMinQty",
   "available",
   "images",
   "variants",
@@ -26,8 +28,69 @@ const editableProductFields = [
   "attributes",
 ];
 
-function productMatches(product, id) {
-  return product.id === id || product.slug === id || String(product._id) === id;
+function toSlug(value) {
+  return String(value || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parseOptionalNumber(val) {
+  if (val === undefined) return undefined;
+  if (val === "" || val === null) return null;
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function parseMinQty(val, fallback = 12) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const num = Number(val);
+  return !Number.isFinite(num) || num < 1 ? fallback : Math.floor(num);
+}
+
+async function ensureCategoriesExist(rawCategories = []) {
+  const inputList = Array.isArray(rawCategories)
+    ? rawCategories
+    : String(rawCategories || "")
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean);
+
+  const categoryIds = [];
+
+  for (const item of inputList) {
+    const rawName =
+      typeof item === "string"
+        ? item.trim()
+        : String(item?.name || item?.slug || "").trim();
+    if (!rawName) continue;
+
+    const slug = toSlug(rawName);
+    if (!slug) continue;
+
+    let existing = await Category.findOne({
+      $or: [
+        { slug },
+        { name: { $regex: `^${escapeRegex(rawName)}$`, $options: "i" } },
+      ],
+    });
+
+    if (!existing) {
+      existing = await Category.create({
+        name: rawName,
+        slug,
+      });
+    }
+
+    categoryIds.push(existing.slug);
+  }
+
+  return [...new Set(categoryIds)];
 }
 
 function sanitizeProductUpdate(body) {
@@ -35,7 +98,27 @@ function sanitizeProductUpdate(body) {
   for (const field of editableProductFields) {
     if (body[field] !== undefined) update[field] = body[field];
   }
+
+  const rawWholesale =
+    body.wholesalePrice !== undefined
+      ? body.wholesalePrice
+      : body.wholesale_price;
+  if (rawWholesale !== undefined) {
+    update.wholesalePrice = parseOptionalNumber(rawWholesale);
+  }
+
+  const rawMinQty =
+    body.wholesaleMinQty !== undefined
+      ? body.wholesaleMinQty
+      : body.wholesale_min_qty;
+  if (rawMinQty !== undefined) {
+    update.wholesaleMinQty = parseMinQty(rawMinQty, 12);
+  }
+
   if (update.price !== undefined) update.price = Number(update.price);
+  if (typeof update.sku === "string") {
+    update.sku = update.sku.trim();
+  }
   if (update.currency === undefined) update.currency = "KES";
   return update;
 }
@@ -101,11 +184,8 @@ adminRouter.patch(
       }
 
       const update = sanitizeProductUpdate(req.body);
+
       try {
-        // Only attempt to JSON.parse when the incoming value is a string
-        // (e.g., when the request came from multipart/form-data). If
-        // express.json() already parsed the body into arrays/objects,
-        // skip parsing to avoid throwing on non-string inputs.
         if (update.categoryIds && typeof update.categoryIds === "string") {
           update.categoryIds = JSON.parse(update.categoryIds);
         }
@@ -121,10 +201,14 @@ adminRouter.patch(
         if (update.attributes && typeof update.attributes === "string") {
           update.attributes = JSON.parse(update.attributes);
         }
-      } catch (e) {
+      } catch (_e) {
         return res.status(400).json({
           message: "Invalid JSON in request body.",
         });
+      }
+
+      if (update.categoryIds !== undefined) {
+        update.categoryIds = await ensureCategoriesExist(update.categoryIds);
       }
 
       if (req.file) {
@@ -143,16 +227,17 @@ adminRouter.patch(
       }
 
       if (update.name && update.name !== existingProduct.name) {
-        update.slug = update.name
-          .toLowerCase()
-          .replace(/[^a-z0-9\s-]/g, "")
-          .replace(/\s+/g, "-");
+        update.slug = toSlug(update.name);
       }
 
-      const updatedProduct = await Product.findOneAndUpdate(query, update, {
-        new: true,
-        runValidators: true,
-      }).lean();
+      const updatedProduct = await Product.findOneAndUpdate(
+        query,
+        { $set: update },
+        {
+          new: true,
+          runValidators: true,
+        },
+      ).lean();
 
       return res.json({
         message: "Product updated successfully",
@@ -163,20 +248,16 @@ adminRouter.patch(
     }
   },
 );
-
 adminRouter.delete("/products/:id", requireAdmin, async (req, res, next) => {
   try {
     const paramId = req.params.id;
 
-    // Build a flexible query array targeting any possible identifier structural variation
     const queryConditions = [{ slug: paramId }, { id: paramId }];
 
-    // Explicitly safe-guard hex validations to prevent Mongoose CastErrors
     if (mongoose.isValidObjectId(paramId)) {
       queryConditions.push({ _id: paramId });
     }
 
-    // Execute lookup targeting any matching profile property criteria
     const deletedProduct = await Product.findOneAndDelete({
       $or: queryConditions,
     });
@@ -197,7 +278,6 @@ adminRouter.delete("/products/:id", requireAdmin, async (req, res, next) => {
 
 adminRouter.post("/products", requireAdmin, upload, async (req, res, next) => {
   try {
-    // ✅ FIX: Force Cloudinary initialization here to guarantee .env variables exist in runtime context
     cloudinary.config({
       cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
       api_key: process.env.CLOUDINARY_API_KEY,
@@ -206,7 +286,6 @@ adminRouter.post("/products", requireAdmin, upload, async (req, res, next) => {
 
     const { name, price, description, available } = req.body;
 
-    // Validation
     if (!name || !price || !description) {
       return res.status(400).json({
         message:
@@ -216,7 +295,6 @@ adminRouter.post("/products", requireAdmin, upload, async (req, res, next) => {
 
     let imageUrls = [];
 
-    // If the frontend sent an image file, upload it to Cloudinary
     if (req.file) {
       const base64Image = `data:${req.file.mimetype};base64,${req.file.buffer.toString("base64")}`;
 
@@ -224,31 +302,65 @@ adminRouter.post("/products", requireAdmin, upload, async (req, res, next) => {
         folder: "mkatoliki_products",
       });
 
-      imageUrls.push(uploadResponse.secure_url); // Save live standard HTTPS URL
+      imageUrls.push(uploadResponse.secure_url);
     }
 
-    // Generate URL slug
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "")
-      .replace(/\s+/g, "-");
+    const slug = toSlug(name);
 
-    // Create and save the product inside MongoDB
+    const parsedCategories = req.body.categoryIds
+      ? typeof req.body.categoryIds === "string"
+        ? JSON.parse(req.body.categoryIds)
+        : req.body.categoryIds
+      : [];
+
+    const resolvedCategoryIds = await ensureCategoriesExist(parsedCategories);
+
+    const parsedTags = req.body.tags
+      ? typeof req.body.tags === "string"
+        ? JSON.parse(req.body.tags)
+        : req.body.tags
+      : [];
+
+    const parsedVariants = req.body.variants
+      ? typeof req.body.variants === "string"
+        ? JSON.parse(req.body.variants)
+        : req.body.variants
+      : [];
+
+    const parsedAttributes = req.body.attributes
+      ? typeof req.body.attributes === "string"
+        ? JSON.parse(req.body.attributes)
+        : req.body.attributes
+      : {};
+
+    const rawWholesale =
+      req.body.wholesalePrice !== undefined
+        ? req.body.wholesalePrice
+        : req.body.wholesale_price;
+    const wholesalePrice = parseOptionalNumber(rawWholesale);
+
+    const rawMinQty =
+      req.body.wholesaleMinQty !== undefined
+        ? req.body.wholesaleMinQty
+        : req.body.wholesale_min_qty;
+    const wholesaleMinQty = parseMinQty(rawMinQty, 12);
+
     const newProduct = new Product({
       name,
       slug,
-      brand: req.body.brand,
+      sku: typeof req.body.sku === "string" ? req.body.sku.trim() : "",
       description,
       price: Number(price),
+      wholesalePrice: wholesalePrice ?? null,
+      wholesaleMinQty,
       currency: "KES",
       available: available === "true" || available === true,
       images: imageUrls,
-      categoryIds: req.body.categoryIds ? JSON.parse(req.body.categoryIds) : [],
-      tags: req.body.tags ? JSON.parse(req.body.tags) : [],
-      variants: req.body.variants ? JSON.parse(req.body.variants) : [],
-      attributes: req.body.attributes ? JSON.parse(req.body.attributes) : {},
+      categoryIds: resolvedCategoryIds,
+      tags: parsedTags,
+      variants: parsedVariants,
+      attributes: parsedAttributes,
       popularity: 0,
-      createdAt: new Date().toISOString(),
     });
 
     await newProduct.save();

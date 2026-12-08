@@ -17,12 +17,12 @@ import { authRouter } from "./routes/auth.js";
 import { adminRouter } from "./routes/admin.js";
 
 const app = express();
-const defaultPort = Number(process.env.PORT || 4000);
+const defaultPort = Number(process.env.PORT || 8080);
 
 const allowedOrigins = [
-  "http://localhost:5173",
   "https://mkatoliki.co.ke",
   "https://www.mkatoliki.co.ke",
+  // "http://localhost:5173",
 ];
 
 // Middleware

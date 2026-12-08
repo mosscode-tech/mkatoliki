@@ -1,16 +1,17 @@
 import dotenv from "dotenv";
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
-import { join } from "path";
+import { dirname, resolve } from "path";
+import { fileURLToPath } from "node:url";
 
-// Dynamically target the .env file in the parent folder (server root)
-dotenv.config({ path: join(process.cwd(), "..", ".env") });
+const envPath = resolve(dirname(fileURLToPath(import.meta.url)), "../.env");
+dotenv.config({ path: envPath });
 
 const dbUri = process.env.MONGO_URI;
 
 if (!dbUri) {
   console.error("❌ MONGO_URI is missing from your .env file!");
-  console.log("Current path scanned:", join(process.cwd(), "..", ".env"));
+  console.log("Current path scanned:", envPath);
   process.exit(1);
 }
 
@@ -30,8 +31,8 @@ async function runSeeder() {
     await mongoose.connect(dbUri);
     console.log("✅ Database connection established.");
 
-    const adminEmail = "admin@mkatoliki.com";
-    const adminPassword = "1234";
+    const adminEmail = "------";
+    const adminPassword = "------";
 
     console.log(`Checking for existing accounts matching: ${adminEmail}`);
     await User.deleteMany({ email: adminEmail.toLowerCase() });
